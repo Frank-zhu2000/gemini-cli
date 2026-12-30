@@ -1,0 +1,135 @@
+name: 'Independent preflight for #31173 (pinned linters)'
+
+on:
+  create:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'Frank-zhu2000/gemini-cli' &&
+      github.event_name == 'create' &&
+      github.event.ref_type == 'branch' &&
+      github.event.ref == 'dot-verify-31173-v2' &&
+      github.ref == 'refs/heads/dot-verify-31173-v2'
+    runs-on: 'ubuntu-22.04'
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: 'true'
+      NO_COLOR: 'true'
+      GEMINI_CLI_TRUST_WORKSPACE: 'true'
+    steps:
+      - name: 'Checkout exact validation commit'
+        uses: 'actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8'
+        with:
+          ref: '${{ github.sha }}'
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 'Verify and checkout the separately reviewed candidate'
+        env:
+          VALIDATION_SHA: '${{ github.event.after || github.sha }}'
+        run: |
+          set -euo pipefail
+          base=d27a9316881a8e3d9d63bdfc8576422b0cd0a9d1
+          expected_tree=58fe279baf423234cb607a7758a560667fe59f73
+          [[ "$VALIDATION_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$VALIDATION_SHA" ]]
+          read -r validation candidate extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ "$validation" == "$VALIDATION_SHA" && "$candidate" =~ ^[0-9a-f]{40}$ && -z "$extra" ]]
+          [[ "$candidate" == '5a80b0fdd1ea424f8f4c0c547022b371d989cc96' ]]
+          [[ "$(git rev-list --parents -n 1 "$candidate")" == "$candidate $base" ]]
+          [[ "$(git rev-parse "$candidate^{tree}")" == "$expected_tree" ]]
+          [[ "$(git diff --name-status "$candidate" "$validation")" == $'A\t.github/workflows/dot-verify-31173.yml' ]]
+          [[ "$(git rev-parse "$base^{tree}")" == '956e2f2d816073004f575ddf83f87fa100f077f3' ]]
+          git diff --check "$base" "$candidate"
+          cat <<'PATHS' | diff -u - <(git diff --name-only "$base" "$candidate")
+          packages/core/src/tools/mcp-client-manager.test.ts
+          packages/core/src/tools/mcp-client-manager.ts
+          packages/core/src/tools/mcp-client.test.ts
+          packages/core/src/tools/mcp-client.ts
+          packages/core/src/tools/mcp-discovery-mismatched-id.test.ts
+          PATHS
+          [[ "$(git rev-parse "$candidate:packages/core/src/tools/mcp-client-manager.test.ts")" == '968956b6e0f2d3c0615dc6b8362be8ddade568eb' ]]
+          [[ "$(git rev-parse "$candidate:packages/core/src/tools/mcp-client-manager.ts")" == 'e9a228073bcea15e1653decf506daf04a852d279' ]]
+          [[ "$(git rev-parse "$candidate:packages/core/src/tools/mcp-client.test.ts")" == '9095368420e33631671417357078aa86988aa9ea' ]]
+          [[ "$(git rev-parse "$candidate:packages/core/src/tools/mcp-client.ts")" == '932fdf5ec2b8b93316e06a31b845553ec8a9251e' ]]
+          [[ "$(git rev-parse "$candidate:packages/core/src/tools/mcp-discovery-mismatched-id.test.ts")" == '6952e69945727fe7e5dc54529262741270c7f895' ]]
+          printf 'Validator commit: %s\nCandidate commit: %s\nCandidate tree: %s\nCandidate parent: %s\n' "$validation" "$candidate" "$expected_tree" "$base"
+          git checkout --detach "$candidate"
+          [[ "$(git write-tree)" == "$expected_tree" ]]
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          echo 'ce59ea7bb4fc7d276d5107c6cb30095c9ef373837e9decca6a9fc160a4cb056a  package-lock.json' | sha256sum --check
+          [[ "$(cat .nvmrc)" == '20' ]]
+          # The upstream-sensitive-word check must see the real upstream main,
+          # not the fork's outdated default branch. This changes only runner-local Git metadata.
+          git remote set-url origin https://github.com/google-gemini/gemini-cli.git
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          [[ "$(git merge-base HEAD origin/main)" == "$base" ]]
+          printf 'Fetched upstream main: %s\n' "$(git rev-parse origin/main)"
+          git diff --numstat "$base" HEAD
+
+      - name: 'Set up locked project Node.js major'
+        uses: 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020'
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: 'Install standard sandbox dependency'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap
+          bwrap --version
+          node -e 'if (process.versions.node.split(".")[0] !== "20") process.exit(1)'
+          node --version
+          npm --version
+
+      - name: 'Install the project-pinned linters with verified archives'
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == 'x86_64' ]]
+          linters="$RUNNER_TEMP/dot-linters"
+          mkdir -p "$linters/actionlint" "$linters/shellcheck"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$linters/.actionlint.tgz" \
+            'https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz'
+          printf '%s  %s\n' '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757' "$linters/.actionlint.tgz" | sha256sum --check
+          tar -xzf "$linters/.actionlint.tgz" -C "$linters/actionlint"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$linters/.shellcheck.txz" \
+            'https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz'
+          printf '%s  %s\n' '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198' "$linters/.shellcheck.txz" | sha256sum --check
+          tar -xf "$linters/.shellcheck.txz" -C "$linters/shellcheck" --strip-components=1
+          actionlint_version="$("$linters/actionlint/actionlint" -version)"
+          shellcheck_version="$("$linters/shellcheck/shellcheck" --version)"
+          printf '%s\n%s\n' "$actionlint_version" "$shellcheck_version"
+          [[ "${actionlint_version%%$'\n'*}" == '1.7.7' ]]
+          grep -Fxq 'version: 0.11.0' <<< "$shellcheck_version"
+          # The unchanged scripts/lint.js prepends these standard subdirectories.
+          # Do not replace or uninstall the runner's system linters.
+          printf 'GEMINI_LINT_TEMP_DIR=%s\n' "$linters" >> "$GITHUB_ENV"
+
+      - name: 'Run complete unchanged npm preflight'
+        run: |
+          set -euo pipefail
+          expected_tree=58fe279baf423234cb607a7758a560667fe59f73
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "$expected_tree" ]]
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          [[ "${GEMINI_LINT_TEMP_DIR:-}" == "$RUNNER_TEMP/dot-linters" ]]
+          [[ -x "$GEMINI_LINT_TEMP_DIR/actionlint/actionlint" ]]
+          [[ -x "$GEMINI_LINT_TEMP_DIR/shellcheck/shellcheck" ]]
+          log="$RUNNER_TEMP/dot-31173-preflight.log"
+          npm run preflight 2>&1 | tee "$log"
+          if grep -Fq 'Falling back to diff against HEAD~1' "$log"; then
+            echo 'Unexpected upstream diff fallback; validation is incomplete.' >&2
+            exit 1
+          fi
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "$expected_tree" ]]
+          [[ "$(git write-tree)" == "$expected_tree" ]]
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          echo 'Exact candidate preflight completed successfully.'
